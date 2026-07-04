@@ -167,6 +167,15 @@ export {
 } from "./core/extensions/index.ts";
 // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
 export type { ReadonlyFooterDataProvider } from "./core/footer-data-provider.ts";
+// HTTP dispatcher (undici global fetch/dispatcher configuration for embedders)
+export {
+	applyHttpProxySettings,
+	configureHttpDispatcher,
+	DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+	formatHttpIdleTimeoutMs,
+	HTTP_IDLE_TIMEOUT_CHOICES,
+	parseHttpIdleTimeoutMs,
+} from "./core/http-dispatcher.ts";
 export { convertToLlm } from "./core/messages.ts";
 export { ModelRegistry } from "./core/model-registry.ts";
 export {
