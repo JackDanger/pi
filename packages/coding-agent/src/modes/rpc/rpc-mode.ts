@@ -445,6 +445,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					thinkingLevel: session.thinkingLevel,
 					isStreaming: session.isStreaming,
 					isCompacting: session.isCompacting,
+					compactionState: session.compactionState,
 					steeringMode: session.steeringMode,
 					followUpMode: session.followUpMode,
 					sessionFile: session.sessionFile,

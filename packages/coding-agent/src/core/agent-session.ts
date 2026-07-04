@@ -42,6 +42,7 @@ import { sleep } from "../utils/sleep.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import {
+	type CompactionProgressCallback,
 	type CompactionResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
@@ -137,6 +138,12 @@ export type AgentSessionEvent =
 			followUp: readonly string[];
 	  }
 	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
+	| {
+			type: "compaction_progress";
+			reason: "manual" | "threshold" | "overflow";
+			tokensSoFar: number;
+			elapsedMs: number;
+	  }
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
@@ -153,6 +160,23 @@ export type AgentSessionEvent =
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
+
+/**
+ * Snapshot of an in-flight compaction. Lets a consumer that (re)attaches
+ * mid-compaction render the current state without waiting for the next
+ * `compaction_progress` event. Undefined when no compaction is running.
+ */
+export interface CompactionState {
+	reason: "manual" | "threshold" | "overflow";
+	/** Epoch ms when compaction_start was emitted. */
+	startedAt: number;
+	/** Estimated summary tokens generated so far. */
+	tokensSoFar: number;
+	/** Milliseconds since startedAt, computed at read time. */
+	elapsedMs: number;
+}
+
+const COMPACTION_PROGRESS_THROTTLE_MS = 300;
 
 // ============================================================================
 // Types
@@ -287,6 +311,9 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _compactionProgress:
+		| { reason: "manual" | "threshold" | "overflow"; startedAt: number; tokensSoFar: number; lastEmitMs: number }
+		| undefined = undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -861,6 +888,46 @@ export class AgentSession {
 			this._compactionAbortController !== undefined ||
 			this._branchSummaryAbortController !== undefined
 		);
+	}
+
+	/**
+	 * Current in-flight compaction detail, or undefined when none is running.
+	 * A consumer that reattaches mid-compaction can read this to render state
+	 * immediately instead of waiting for the next compaction_progress event.
+	 */
+	get compactionState(): CompactionState | undefined {
+		const progress = this._compactionProgress;
+		if (!progress) {
+			return undefined;
+		}
+		return {
+			reason: progress.reason,
+			startedAt: progress.startedAt,
+			tokensSoFar: progress.tokensSoFar,
+			elapsedMs: Date.now() - progress.startedAt,
+		};
+	}
+
+	private _beginCompactionProgress(reason: "manual" | "threshold" | "overflow"): CompactionProgressCallback {
+		this._compactionProgress = { reason, startedAt: Date.now(), tokensSoFar: 0, lastEmitMs: 0 };
+		return (newTokens: number) => {
+			const progress = this._compactionProgress;
+			if (!progress) {
+				return;
+			}
+			progress.tokensSoFar += newTokens;
+			const now = Date.now();
+			if (now - progress.lastEmitMs < COMPACTION_PROGRESS_THROTTLE_MS) {
+				return;
+			}
+			progress.lastEmitMs = now;
+			this._emit({
+				type: "compaction_progress",
+				reason: progress.reason,
+				tokensSoFar: progress.tokensSoFar,
+				elapsedMs: now - progress.startedAt,
+			});
+		};
 	}
 
 	/** All messages including custom types like BashExecutionMessage */
@@ -1679,6 +1746,7 @@ export class AgentSession {
 		await this.abort();
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
+		const onProgress = this._beginCompactionProgress("manual");
 
 		try {
 			if (!this.model) {
@@ -1747,6 +1815,7 @@ export class AgentSession {
 					this.thinkingLevel,
 					this.agent.streamFn,
 					env,
+					onProgress,
 				);
 				summary = result.summary;
 				firstKeptEntryId = result.firstKeptEntryId;
@@ -1808,6 +1877,7 @@ export class AgentSession {
 			throw error;
 		} finally {
 			this._compactionAbortController = undefined;
+			this._compactionProgress = undefined;
 			this._reconnectToAgent();
 		}
 	}
@@ -1965,6 +2035,7 @@ export class AgentSession {
 
 			this._emit({ type: "compaction_start", reason });
 			this._autoCompactionAbortController = new AbortController();
+			const onProgress = this._beginCompactionProgress(reason);
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -2021,6 +2092,7 @@ export class AgentSession {
 					this.thinkingLevel,
 					this.agent.streamFn,
 					env,
+					onProgress,
 				);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;
@@ -2099,6 +2171,7 @@ export class AgentSession {
 			return false;
 		} finally {
 			this._autoCompactionAbortController = undefined;
+			this._compactionProgress = undefined;
 		}
 	}
 

@@ -545,16 +545,38 @@ function createSummarizationOptions(
 	return options;
 }
 
+/**
+ * Reports newly generated summary tokens since the previous invocation while a
+ * compaction summary streams. Deltas (not cumulative totals) so callers can sum
+ * across the multiple LLM calls a single compaction may make.
+ */
+export type CompactionProgressCallback = (newTokens: number) => void;
+
 async function completeSummarization(
 	model: Model<any>,
 	context: Context,
 	options: SimpleStreamOptions,
 	streamFn?: StreamFn,
+	onProgress?: CompactionProgressCallback,
 ): Promise<AssistantMessage> {
 	if (!streamFn) {
 		return completeSimple(model, context, options);
 	}
 	const stream = await streamFn(model, context, options);
+	if (onProgress) {
+		let chars = 0;
+		let reportedTokens = 0;
+		for await (const event of stream) {
+			if (event.type === "text_delta") {
+				chars += event.delta.length;
+				const tokens = Math.ceil(chars / 4);
+				if (tokens > reportedTokens) {
+					onProgress(tokens - reportedTokens);
+					reportedTokens = tokens;
+				}
+			}
+		}
+	}
 	return stream.result();
 }
 
@@ -574,6 +596,7 @@ export async function generateSummary(
 	thinkingLevel?: ThinkingLevel,
 	streamFn?: StreamFn,
 	env?: Record<string, string>,
+	onProgress?: CompactionProgressCallback,
 ): Promise<string> {
 	const maxTokens = Math.min(
 		Math.floor(0.8 * reserveTokens),
@@ -613,6 +636,7 @@ export async function generateSummary(
 		{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
 		completionOptions,
 		streamFn,
+		onProgress,
 	);
 
 	if (response.stopReason === "error") {
@@ -766,6 +790,7 @@ export async function compact(
 	thinkingLevel?: ThinkingLevel,
 	streamFn?: StreamFn,
 	env?: Record<string, string>,
+	onProgress?: CompactionProgressCallback,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -796,6 +821,7 @@ export async function compact(
 						thinkingLevel,
 						streamFn,
 						env,
+						onProgress,
 					)
 				: "No prior history.";
 		const turnPrefixResult = await generateTurnPrefixSummary(
@@ -808,6 +834,7 @@ export async function compact(
 			signal,
 			thinkingLevel,
 			streamFn,
+			onProgress,
 		);
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
@@ -825,6 +852,7 @@ export async function compact(
 			thinkingLevel,
 			streamFn,
 			env,
+			onProgress,
 		);
 	}
 
@@ -857,6 +885,7 @@ async function generateTurnPrefixSummary(
 	signal?: AbortSignal,
 	thinkingLevel?: ThinkingLevel,
 	streamFn?: StreamFn,
+	onProgress?: CompactionProgressCallback,
 ): Promise<string> {
 	const maxTokens = Math.min(
 		Math.floor(0.5 * reserveTokens),
@@ -878,6 +907,7 @@ async function generateTurnPrefixSummary(
 		{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
 		createSummarizationOptions(model, maxTokens, apiKey, headers, env, signal, thinkingLevel),
 		streamFn,
+		onProgress,
 	);
 
 	if (response.stopReason === "error") {

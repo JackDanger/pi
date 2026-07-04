@@ -170,6 +170,57 @@ describe("AgentSession compaction characterization", () => {
 		expect(getStreamCallCount()).toBe(1);
 	});
 
+	it("emits compaction_progress and exposes compactionState while the summary streams", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+
+		const deltas = ["First chunk of the summary. ", "Second chunk with more detail."];
+		harness.session.agent.streamFn = (model) => {
+			const stream = createAssistantMessageEventStream();
+			const message: AssistantMessage = {
+				...fauxAssistantMessage(deltas.join("")),
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: createUsage(10),
+			};
+			void (async () => {
+				for (const delta of deltas) {
+					stream.push({ type: "text_delta", contentIndex: 0, delta, partial: message });
+				}
+				stream.push({ type: "done", reason: "stop", message });
+			})();
+			return stream;
+		};
+
+		let stateDuringProgress: ReturnType<() => typeof harness.session.compactionState> | undefined;
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_progress") {
+				stateDuringProgress = harness.session.compactionState;
+			}
+		});
+
+		expect(harness.session.compactionState).toBeUndefined();
+
+		await harness.session.compact();
+
+		const progressEvents = harness.eventsOfType("compaction_progress");
+		expect(progressEvents.length).toBeGreaterThan(0);
+		expect(progressEvents[0]?.tokensSoFar).toBeGreaterThan(0);
+		expect(progressEvents[0]?.reason).toBe("manual");
+		expect(progressEvents[0]?.elapsedMs).toBeGreaterThanOrEqual(0);
+		const lastProgress = progressEvents.at(-1);
+		expect(lastProgress?.tokensSoFar).toBeGreaterThanOrEqual(progressEvents[0]?.tokensSoFar ?? 0);
+
+		expect(stateDuringProgress).toBeDefined();
+		expect(stateDuringProgress?.reason).toBe("manual");
+		expect(stateDuringProgress?.tokensSoFar).toBeGreaterThan(0);
+
+		expect(harness.session.compactionState).toBeUndefined();
+		expect(harness.session.isCompacting).toBe(false);
+	});
+
 	it("cancels in-progress manual compaction when abortCompaction is called", async () => {
 		const harness = await createHarness({
 			settings: { compaction: { keepRecentTokens: 1 } },
